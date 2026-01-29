@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -62,6 +63,7 @@ import java.util.function.Supplier;
 public class NioAsyncLoadBalanceClient implements AsyncLoadBalanceClient {
     private static final Logger logger = LoggerFactory.getLogger(NioAsyncLoadBalanceClient.class);
     private static final long PENALIZATION_MILLIS = TimeUnit.SECONDS.toMillis(1L);
+    private static final int MAX_PENALIZATIONS_BEFORE_REBALANCE = 5;
 
     private final NodeIdentifier nodeIdentifier;
     private final SSLContext sslContext;
@@ -73,6 +75,7 @@ public class NioAsyncLoadBalanceClient implements AsyncLoadBalanceClient {
 
     private volatile boolean running = false;
     private final AtomicLong penalizationEnd = new AtomicLong(0L);
+    private final AtomicInteger penalizationCount = new AtomicInteger(0);
 
     private final Map<String, RegisteredPartition> registeredPartitions = new HashMap<>();
     private final Queue<RegisteredPartition> partitionQueue = new LinkedBlockingQueue<>();
@@ -196,6 +199,7 @@ public class NioAsyncLoadBalanceClient implements AsyncLoadBalanceClient {
             // set penalization end to 0 so that next time we don't need to check System.currentTimeMillis() because
             // systems calls are expensive enough that we'd like to avoid them when we can.
             penalizationEnd.compareAndSet(endTimestamp, 0L);
+            penalizationCount.set(0);
             return false;
         }
 
@@ -205,8 +209,22 @@ public class NioAsyncLoadBalanceClient implements AsyncLoadBalanceClient {
     private void penalize() {
         logger.debug("Penalizing {}", this);
         this.penalizationEnd.set(System.currentTimeMillis() + PENALIZATION_MILLIS);
+
+        final int count = penalizationCount.incrementAndGet();
+        if (count >= MAX_PENALIZATIONS_BEFORE_REBALANCE) {
+            logger.info("Node {} has been penalized {} times consecutively, triggering rebalance", nodeIdentifier, count);
+            triggerRebalanceOnPenalizationThreshold();
+        }
     }
 
+    private void triggerRebalanceOnPenalizationThreshold() {
+        for (final RegisteredPartition partition : getRegisteredPartitions().values()) {
+            if (partition.getFailureCallback().isRebalanceOnFailure()) {
+                failFlowFiles(partition);
+            }
+        }
+        penalizationCount.set(0);
+    }
 
     public boolean communicate() throws IOException {
         if (!running) {
@@ -281,6 +299,7 @@ public class NioAsyncLoadBalanceClient implements AsyncLoadBalanceClient {
             final LoadBalanceSession.LoadBalanceSessionState sessionState = loadBalanceSession.getSessionState();
             if (sessionState.isComplete() && sessionState != LoadBalanceSession.LoadBalanceSessionState.CANCELED) {
                 loadBalanceSession.getPartition().getSuccessCallback().onTransactionComplete(loadBalanceSession.getAndPurgeFlowFilesSent(), nodeIdentifier);
+                penalizationCount.set(0);
             }
 
             return anySuccess;
