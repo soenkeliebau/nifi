@@ -78,9 +78,9 @@ Thin subclass of `AbstractGitFlowRegistryClient` (~100-120 lines).
 **Abstract method implementations:**
 
 - `createPropertyDescriptors()` — returns the 7 custom properties
-- `createRepositoryClient(context)` — builds `NativeGitRepositoryClient` via builder pattern
+- `createRepositoryClient(context)` — builds `NativeGitRepositoryClient` via builder pattern, passing remote URL, local path, auth credentials, `REPOSITORY_PATH` (as `repoPath`), and SSL context
 - `getStorageLocation(client)` — returns the configured remote URL
-- `isStorageLocationApplicable(context, location)` — matches the configured `REMOTE_URL` against the given storage location. Returns `true` if the location equals the configured remote URL. This avoids the fragility of a catch-all negation approach and is consistent with how the framework iterates registered clients to find the applicable one for a given flow's storage location.
+- `isStorageLocationApplicable(context, location)` — matches the configured `REMOTE_URL` against the given storage location. Returns `true` if the location equals the configured remote URL after normalization (strip trailing `/` and `.git` suffix for comparison). This avoids the fragility of a catch-all negation approach and handles trivial URL variations.
 
 ### `NativeGitAuthenticationType`
 
@@ -121,7 +121,7 @@ Every read starts with `git.fetch()` from the remote to ensure data is current (
 | Method | JGit Implementation |
 |---|---|
 | `hasReadPermission()` | `true` if construction succeeded (clone/open worked); set once at construction time |
-| `hasWritePermission()` | Cached result from `LsRemoteCommand` validation at construction |
+| `hasWritePermission()` | Cached result from `LsRemoteCommand` at construction. Note: `LsRemoteCommand` verifies reachability and auth, not push access specifically. A false positive is acceptable — the actual push will fail with a clear error. |
 | `getBranches()` | After fetch, iterate `repo.getRefDatabase().getRefsByPrefix("refs/remotes/origin/")`, strip `refs/remotes/origin/` prefix |
 | `getTopLevelDirectoryNames(branch)` | Resolve `refs/remotes/origin/{branch}` to commit, `TreeWalk` at depth 1, filter for subtrees (directories) |
 | `getFileNames(dir, branch)` | Resolve branch, `TreeWalk` into the subdirectory, return blob entry names |
@@ -175,7 +175,12 @@ A `synchronized` block per branch around fetch-build-push would prevent wasted w
 
 #### Path Resolution
 
-The `REPOSITORY_PATH` property (inherited from `AbstractGitFlowRegistryClient`) allows confining flow storage to a subdirectory within the repository. The abstract class prepends this path to all file paths before calling `GitRepositoryClient` methods. The JGit tree walks in `NativeGitRepositoryClient` receive already-prefixed paths and do not need to apply `REPOSITORY_PATH` themselves.
+The `REPOSITORY_PATH` property (inherited from `AbstractGitFlowRegistryClient`) allows confining flow storage to a subdirectory within the repository. The abstract class does **not** prepend this path itself — instead, it is passed to the client builder, and each `GitRepositoryClient` implementation handles path resolution internally. Following the pattern established by `GitHubRepositoryClient` and `GitLabRepositoryClient`:
+
+- `REPOSITORY_PATH` is passed to the `NativeGitRepositoryClient` builder as a `repoPath` parameter and stored as a field.
+- A private `getResolvedPath(String path)` helper prepends `repoPath` to all incoming paths: `return repoPath == null ? path : repoPath + "/" + path`.
+- Every method that takes a `path`, `directory`, or `branch` parameter must call `getResolvedPath()` before performing tree walks, commit log queries, or content reads.
+- `getTopLevelDirectoryNames(branch)` must start the tree walk at `repoPath` (not the repository root) when `REPOSITORY_PATH` is configured.
 
 #### Empty Repository Handling
 
